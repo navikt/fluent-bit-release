@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Fluent Bit version to build (e.g., 4.2.0, leave empty for latest)'
+        description: 'Fluent Bit version to build (e.g., 5.2.1, leave empty for latest)'
         required: false
         type: string
       dry_run:
@@ -20,7 +20,7 @@ on:
     - cron: '0 0 * * *'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check-version:
@@ -48,13 +48,21 @@ jobs:
 
       - name: Get Fluent Bit version
         id: get_version
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
         run: |
-          if [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
+          if [[ -n "$MANUAL_VERSION" ]]; then
+            VERSION="$MANUAL_VERSION"
             echo "Using specified version: $VERSION"
+          elif [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            VERSION=5.2.1
           else
-            VERSION=$(curl -s https://api.github.com/repos/fluent/fluent-bit/releases/latest | jq -r '.tag_name' | sed 's/^v//')
+            VERSION=$(curl -fsSL https://api.github.com/repos/fluent/fluent-bit/releases/latest | jq -er '.tag_name | ltrimstr("v")')
             echo "Using latest version: $VERSION"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a Fluent Bit version like 5.2.1"
+            exit 1
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Fluent Bit version: $VERSION"
@@ -64,7 +72,6 @@ jobs:
         run: |
           VERSION="${{ steps.get_version.outputs.version }}"
           IS_DRY_RUN="${{ steps.set_dry_run.outputs.is_dry_run }}"
-          MANUAL_VERSION="${{ inputs.version }}"
 
           if [[ "$IS_DRY_RUN" == "true" ]]; then
             echo "Dry run mode: will build regardless of existing release"
@@ -82,6 +89,7 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ github.token }}
+          MANUAL_VERSION: ${{ inputs.version }}
 
   skip-notification:
     needs: check-version
@@ -93,197 +101,60 @@ jobs:
           echo "::notice::Skipping build - Fluent Bit v${{ needs.check-version.outputs.latest_version }} already released"
           echo "No new version to build. Current latest: v${{ needs.check-version.outputs.latest_version }}"
 
-  build-deps:
-    needs: check-version
-    if: needs.check-version.outputs.should_build == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            cmake \
-            flex \
-            bison \
-            wget \
-            git
-
-      - name: Build zlib statically
-        run: |
-          cd /tmp
-          wget https://zlib.net/zlib-1.3.1.tar.gz
-          tar -xzf zlib-1.3.1.tar.gz
-          cd zlib-1.3.1
-          ./configure --prefix=/usr/local/zlib --static
-          make -j$(nproc)
-          sudo make install
-          cd /
-          rm -rf /tmp/zlib-1.3.1*
-
-      - name: Build zstd statically
-        run: |
-          cd /tmp
-          wget https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
-          tar -xzf zstd-1.5.6.tar.gz
-          cd zstd-1.5.6/build/cmake
-          cmake -DCMAKE_BUILD_TYPE=Release \
-                -DBUILD_SHARED_LIBS=OFF \
-                -DZSTD_BUILD_SHARED=OFF \
-                -DZSTD_BUILD_STATIC=ON \
-                -DZSTD_BUILD_PROGRAMS=OFF \
-                -DZSTD_BUILD_CONTRIB=OFF \
-                -DZSTD_BUILD_TESTS=OFF \
-                -DCMAKE_INSTALL_PREFIX=/usr/local/zstd \
-                .
-          make -j$(nproc)
-          sudo make install
-          cd /
-          rm -rf /tmp/zstd-1.5.6*
-
-      - name: Build OpenSSL statically
-        run: |
-          cd /tmp
-          wget https://www.openssl.org/source/openssl-3.0.15.tar.gz
-          tar -xzf openssl-3.0.15.tar.gz
-          cd openssl-3.0.15
-          ./config no-shared --prefix=/usr/local/ssl
-          make -j$(nproc)
-          sudo make install
-          cd /
-          rm -rf /tmp/openssl-3.0.15*
-
-      - name: Cache dependencies
-        run: |
-          mkdir -p deps-cache
-          sudo tar -czf deps-cache/static-libs.tar.gz \
-            /usr/local/zlib \
-            /usr/local/zstd \
-            /usr/local/ssl
-
-      - name: Upload dependencies
-        uses: actions/upload-artifact@v4
-        with:
-          name: static-dependencies
-          path: deps-cache/static-libs.tar.gz
-          retention-days: 1
-
   build:
-    needs: [check-version, build-deps]
+    needs: check-version
     if: needs.check-version.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        variant:
-          - name: "no-lua"
-            suffix: "static"
-            luajit: "No"
-            description: "Static build without Lua support"
-          - name: "luajit"
-            suffix: "static-luajit"
-            luajit: "Yes"
-            description: "Static build with LuaJIT support"
+        variant: [no-lua, luajit]
     steps:
-      - name: Install build tools
+      - uses: actions/checkout@v4
+      - name: Build and package the static binary
+        env:
+          VERSION: ${{ needs.check-version.outputs.latest_version }}
+          VARIANT: ${{ matrix.variant }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential \
-            cmake \
-            flex \
-            bison \
-            wget \
-            git
-
-      - name: Download dependencies
-        uses: actions/download-artifact@v4
-        with:
-          name: static-dependencies
-          path: deps-cache
-
-      - name: Extract dependencies
-        run: |
-          sudo tar -xzf deps-cache/static-libs.tar.gz -C /
-
-      - name: Download Fluent Bit source
-        run: |
-          VERSION="${{ needs.check-version.outputs.latest_version }}"
-          wget "https://github.com/fluent/fluent-bit/archive/refs/tags/v${VERSION}.tar.gz"
-          tar -xzf "v${VERSION}.tar.gz"
-          cd "fluent-bit-${VERSION}"
-
-      - name: Build Fluent Bit statically (${{ matrix.variant.description }})
-        run: |
-          VERSION="${{ needs.check-version.outputs.latest_version }}"
-          cd "fluent-bit-${VERSION}"
-
-          # Remove build directory if it exists and create fresh one
-          rm -rf build
-          mkdir build
-          cd build
-
-          # Configure with static linking
-          cmake -DCMAKE_BUILD_TYPE=Release \
-                -DFLB_RELEASE=On \
-                -DFLB_DEBUG=No \
-                -DFLB_STATIC_LIBS=On \
-                -DFLB_SHARED_LIB=Off \
-                -DFLB_TRACE=On \
-                -DFLB_IN_SYSTEMD=Off \
-                -DFLB_CONFIG_YAML=Off \
-                -DFLB_WASM=No \
-                -DFLB_LUAJIT=${{ matrix.variant.luajit }} \
-                -DOPENSSL_ROOT_DIR=/usr/local/ssl \
-                -DOPENSSL_USE_STATIC_LIBS=ON \
-                -DZLIB_ROOT=/usr/local/zlib \
-                -DZLIB_USE_STATIC_LIBS=ON \
-                -DCMAKE_PREFIX_PATH="/usr/local/zstd" \
-                -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
-                -DBUILD_SHARED_LIBS=OFF \
-                -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc" \
-                -DCMAKE_C_FLAGS="-fcommon" \
-                ..
-
-          # Build
-          make -j$(nproc)
-
-          # Verify the binary is statically linked
-          file bin/fluent-bit
-          ldd bin/fluent-bit || echo "Binary is statically linked (expected)"
-
-      - name: Package artifacts (${{ matrix.variant.name }})
-        run: |
-          VERSION="${{ needs.check-version.outputs.latest_version }}"
-          VARIANT="${{ matrix.variant.name }}"
-          SUFFIX="${{ matrix.variant.suffix }}"
-          cd "fluent-bit-${VERSION}/build"
-
-          # Create package directory
-          mkdir -p fluent-bit-linux-x86_64
-          cp bin/fluent-bit fluent-bit-linux-x86_64/
-
-          # Create tarball with variant suffix
-          tar -czf "fluent-bit-${VERSION}-linux-x86_64-${SUFFIX}.tar.gz" fluent-bit-linux-x86_64
-
-          # Generate checksums
-          sha256sum "fluent-bit-${VERSION}-linux-x86_64-${SUFFIX}.tar.gz" > "fluent-bit-${VERSION}-linux-x86_64-${SUFFIX}.tar.gz.sha256"
-          sha512sum "fluent-bit-${VERSION}-linux-x86_64-${SUFFIX}.tar.gz" > "fluent-bit-${VERSION}-linux-x86_64-${SUFFIX}.tar.gz.sha512"
-
-          # Move to workspace root
-          mv "fluent-bit-${VERSION}-linux-x86_64-${SUFFIX}.tar.gz"* "$GITHUB_WORKSPACE/"
+          docker build -f Dockerfile.test -t fluent-bit-static-build .
+          mkdir -p artifacts
+          docker run --rm -v "$PWD/artifacts:/output" fluent-bit-static-build "$VARIANT" "$VERSION"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fluent-bit-linux-x86_64-${{ matrix.variant.name }}
-          path: |
-            fluent-bit-*.tar.gz
-            fluent-bit-*.tar.gz.sha256
-            fluent-bit-*.tar.gz.sha512
+          name: fluent-bit-linux-x86_64-${{ matrix.variant }}
+          path: artifacts/
+          if-no-files-found: error
+
+  smoke-test:
+    needs: [check-version, build]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        rhel: [8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fluent-bit-linux-x86_64-*
+          merge-multiple: true
+          path: artifacts
+      - name: Test both release variants on Red Hat UBI
+        env:
+          RHEL: ${{ matrix.rhel }}
+          VERSION: ${{ needs.check-version.outputs.latest_version }}
+        run: |
+          docker run --rm \
+            -v "$PWD/artifacts:/artifacts:ro" \
+            -v "$PWD/smoke-test.sh:/smoke-test.sh:ro" \
+            "registry.access.redhat.com/ubi${RHEL}/ubi:latest" \
+            bash /smoke-test.sh "$VERSION"
 
   release:
-    needs: [check-version, build]
+    needs: [check-version, smoke-test]
     if: needs.check-version.outputs.is_dry_run == 'false'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -300,7 +171,7 @@ jobs:
           VERSION="${{ needs.check-version.outputs.latest_version }}"
 
           cat > release_notes.md << 'EOF'
-          Statically compiled Fluent Bit v$VERSION for Linux x86_64
+          Statically compiled Fluent Bit v$VERSION for Linux x86_64, tested on Red Hat UBI 8, 9, and 10.
 
           This release contains statically linked binaries of Fluent Bit built from the official source at https://github.com/fluent/fluent-bit/releases/tag/v$VERSION
 
@@ -313,7 +184,7 @@ jobs:
           cd fluent-bit-linux-x86_64
           ./fluent-bit --version
           ```
-          - **Features**: Fully static, zero dependencies, maximum portability
+          - **Features**: Static executable with no shared-library dependencies at startup
           - **Limitations**: No Lua filter support
           - **Use case**: Production deployments where Lua filters are not needed
 
@@ -367,7 +238,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   dry-run-summary:
-    needs: [check-version, build]
+    needs: [check-version, smoke-test]
     if: needs.check-version.outputs.is_dry_run == 'true'
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,4 @@
+*
+!Dockerfile.test
+!build-static-libs.sh
+!test-build.sh
